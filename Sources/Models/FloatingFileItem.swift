@@ -1,4 +1,5 @@
 import AppKit
+import QuickLookThumbnailing
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -34,22 +35,22 @@ public class FloatingFileItem: Identifiable, ObservableObject {
         return formatter.string(fromByteCount: fileSize)
     }
 
+    /// QuickLook renders a small, aspect-correct thumbnail off the main thread for any file type
+    /// (instead of decoding the full image on the main actor); falls back to the Finder icon.
     public func loadThumbnail() {
-        Task { @MainActor in
-            if let image = NSImage(contentsOf: self.url) {
-                // Resize for thumbnail preview
-                let size = NSSize(width: 120, height: 120)
-                let resized = NSImage(size: size)
-                resized.lockFocus()
-                image.draw(in: NSRect(origin: .zero, size: size),
-                           from: NSRect(origin: .zero, size: image.size),
-                           operation: .copy,
-                           fraction: 1.0)
-                resized.unlockFocus()
-                self.thumbnail = resized
-            } else {
-                let icon = NSWorkspace.shared.icon(forFile: self.url.path)
-                self.thumbnail = icon
+        thumbnail = NSWorkspace.shared.icon(forFile: url.path)
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: 120, height: 120),
+            scale: scale,
+            representationTypes: .thumbnail
+        )
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] representation, _ in
+            guard let cgImage = representation?.cgImage else { return }
+            let size = NSSize(width: CGFloat(cgImage.width) / scale, height: CGFloat(cgImage.height) / scale)
+            Task { @MainActor in
+                self?.thumbnail = NSImage(cgImage: cgImage, size: size)
             }
         }
     }

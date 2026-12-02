@@ -5,7 +5,13 @@ public final class SoundManager: @unchecked Sendable {
 
     private init() {}
 
+    /// Mirrors the "Sound and Haptic Feedback" toggle in Settings (default on).
+    private var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: "enableSoundAndHaptics") as? Bool ?? true
+    }
+
     public func playPetalHover() {
+        guard isEnabled else { return }
         // Subtle haptic tick
         NSHapticFeedbackManager.defaultPerformer.perform(
             .alignment,
@@ -14,6 +20,7 @@ public final class SoundManager: @unchecked Sendable {
     }
 
     public func playActionComplete() {
+        guard isEnabled else { return }
         // Strong haptic confirmation & system audio feedback
         NSHapticFeedbackManager.defaultPerformer.perform(
             .levelChange,
@@ -23,6 +30,7 @@ public final class SoundManager: @unchecked Sendable {
     }
 
     public func playDropSuccess() {
+        guard isEnabled else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(
             .levelChange,
             performanceTime: .now

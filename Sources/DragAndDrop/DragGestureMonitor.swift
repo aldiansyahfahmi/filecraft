@@ -13,6 +13,7 @@ public final class DragGestureMonitor: @unchecked Sendable {
 
     public var onDragDetected: (([URL], CGPoint, ConversionFanMode) -> Void)? = nil
     public var onModeSwitched: ((ConversionFanMode) -> Void)? = nil
+    /// Called on Escape, and when a drag that summoned the wheel ends without dropping on it.
     public var onEscapeDismiss: (() -> Void)? = nil
     public var isEnabled: Bool = true
 
@@ -25,7 +26,7 @@ public final class DragGestureMonitor: @unchecked Sendable {
 
         let queue = DispatchQueue.main
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(30))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(30), leeway: .milliseconds(10))
 
         timer.setEventHandler { [weak self] in
             self?.checkDragState()
@@ -47,11 +48,12 @@ public final class DragGestureMonitor: @unchecked Sendable {
         // 1. Check if Escape key (keycode 0x35) is pressed to cancel
         let isEscapeDown = CGEventSource.keyState(.combinedSessionState, key: 0x35)
         if isEscapeDown {
-            if isOverlayShownForCurrentDrag {
-                isOverlayShownForCurrentDrag = false
-                DispatchQueue.main.async { [weak self] in
-                    self?.onEscapeDismiss?()
-                }
+            // Also dismisses a wheel opened from the menu/hot key (its panel can't take key focus).
+            // Clearing isDraggingFiles stops the wheel from re-summoning while the button is still held.
+            isOverlayShownForCurrentDrag = false
+            isDraggingFiles = false
+            DispatchQueue.main.async { [weak self] in
+                self?.onEscapeDismiss?()
             }
             return
         }
@@ -92,7 +94,7 @@ public final class DragGestureMonitor: @unchecked Sendable {
             if isDraggingFiles, let mode = requestedMode {
                 if !isOverlayShownForCurrentDrag {
                     // Initial Summon of Wheel
-                    if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL], !urls.isEmpty {
+                    if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
                         isOverlayShownForCurrentDrag = true
                         currentMode = mode
                         let mouseLocation = NSEvent.mouseLocation
@@ -110,7 +112,14 @@ public final class DragGestureMonitor: @unchecked Sendable {
                 }
             }
         } else {
-            // Mouse button released
+            // Mouse button released. If the drop missed the wheel (or the drag was cancelled), the wheel would
+            // linger forever; dismiss it once a drop on the wheel has had time to be delivered.
+            if isOverlayShownForCurrentDrag {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, !self.isOverlayShownForCurrentDrag else { return }
+                    self.onEscapeDismiss?()
+                }
+            }
             isDraggingFiles = false
             isOverlayShownForCurrentDrag = false
             lastChangeCount = currentChangeCount

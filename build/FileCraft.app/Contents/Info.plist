@@ -28,5 +28,7 @@
     <string>NSApplication</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2025 FileCraft. All rights reserved.</string>
 </dict>
 </plist>

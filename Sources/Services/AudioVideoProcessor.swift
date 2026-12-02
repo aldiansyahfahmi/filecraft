@@ -6,40 +6,27 @@ import UniformTypeIdentifiers
 public enum AudioVideoProcessor {
 
     // MARK: - Mute Video (Remove Audio Track)
+    /// Stream copy without audio: no re-encode, keeps rotation and every video/subtitle track.
     public static func muteVideo(inputURL: URL, outputURL: URL) async throws {
-        let asset = AVURLAsset(url: inputURL)
-        let composition = AVMutableComposition()
-
-        let videoTracks = try await asset.loadTracks(withMediaType: .video)
-        guard let firstVideoTrack = videoTracks.first else {
-            throw NSError(domain: "AudioVideoProcessor", code: 1, userInfo: [NSLocalizedDescriptionKey: "No video track found"])
-        }
-
-        let compVideoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-        let duration = try await asset.load(.duration)
-        let timeRange = CMTimeRange(start: .zero, duration: duration)
-        try compVideoTrack?.insertTimeRange(timeRange, of: firstVideoTrack, at: .zero)
-
-        guard let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
-            throw NSError(domain: "AudioVideoProcessor", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to create export session"])
-        }
-
-        exportSession.outputURL = outputURL
-        exportSession.outputFileType = .mov
-        await exportSession.export()
-
-        if exportSession.status != .completed {
-            throw exportSession.error ?? NSError(domain: "AudioVideoProcessor", code: 3, userInfo: [NSLocalizedDescriptionKey: "Export failed"])
-        }
+        try ToolRunner.ffmpeg(input: inputURL, output: ToolRunner.uniqueURL(outputURL), ["-map", "0:v", "-map", "0:s?", "-c", "copy"])
     }
 
     // MARK: - Video Snapshot (Extract Frame as Image)
+    /// Writes a PNG frame. For audio-only input it writes a waveform picture instead.
     public static func extractSnapshot(inputURL: URL, outputURL: URL) async throws {
+        let outputURL = ToolRunner.uniqueURL(outputURL)
         let asset = AVURLAsset(url: inputURL)
+        let hasVideo = !((try? await asset.loadTracks(withMediaType: .video)) ?? []).isEmpty
+        guard hasVideo else {
+            try ToolRunner.ffmpeg(input: inputURL, output: outputURL,
+                                  ["-filter_complex", "showwavespic=s=1600x400:colors=0xFF8C00", "-frames:v", "1"])
+            return
+        }
+
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-
-        let time = CMTime(seconds: 1.0, preferredTimescale: 600)
+        let seconds = CMTimeGetSeconds(try await asset.load(.duration))
+        let time = CMTime(seconds: min(1.0, seconds.isFinite ? seconds / 2 : 0), preferredTimescale: 600)
         let cgImage = try await generator.image(at: time).image
 
         guard let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {
@@ -51,36 +38,15 @@ public enum AudioVideoProcessor {
         }
     }
 
-    // MARK: - Extract Audio from Video (To M4A / Audio)
+    // MARK: - Extract Audio from Video / Convert Audio
+    /// Codec follows `outputURL`'s extension (mp3, m4a, wav, aiff, flac…).
     public static func extractAudio(inputURL: URL, outputURL: URL) async throws {
-        let asset = AVURLAsset(url: inputURL)
-        guard let exportSession = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
-            throw NSError(domain: "AudioVideoProcessor", code: 6, userInfo: [NSLocalizedDescriptionKey: "Failed to create audio export session"])
-        }
-
-        exportSession.outputURL = outputURL
-        exportSession.outputFileType = .m4a
-        await exportSession.export()
-
-        if exportSession.status != .completed {
-            throw exportSession.error ?? NSError(domain: "AudioVideoProcessor", code: 7, userInfo: [NSLocalizedDescriptionKey: "Audio export failed"])
-        }
+        try transcode(inputURL: inputURL, outputURL: ToolRunner.uniqueURL(outputURL))
     }
 
     // MARK: - Compress Video
     public static func compressVideo(inputURL: URL, outputURL: URL) async throws {
-        let asset = AVURLAsset(url: inputURL)
-        guard let exportSession = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetMediumQuality) else {
-            throw NSError(domain: "AudioVideoProcessor", code: 8, userInfo: [NSLocalizedDescriptionKey: "Failed to create video compression session"])
-        }
-
-        exportSession.outputURL = outputURL
-        exportSession.outputFileType = .mp4
-        await exportSession.export()
-
-        if exportSession.status != .completed {
-            throw exportSession.error ?? NSError(domain: "AudioVideoProcessor", code: 9, userInfo: [NSLocalizedDescriptionKey: "Video compression failed"])
-        }
+        try compressMedia(inputURL: inputURL, outputURL: ToolRunner.uniqueURL(outputURL))
     }
 
     // MARK: - Change Video Speed (2x Speed)
@@ -96,6 +62,7 @@ public enum AudioVideoProcessor {
             let compTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
             try compTrack?.insertTimeRange(timeRange, of: videoTrack, at: .zero)
             compTrack?.scaleTimeRange(timeRange, toDuration: scaledDuration)
+            compTrack?.preferredTransform = try await videoTrack.load(.preferredTransform)
         }
 
         if let audioTrack = try await asset.loadTracks(withMediaType: .audio).first {
@@ -108,8 +75,9 @@ public enum AudioVideoProcessor {
             throw NSError(domain: "AudioVideoProcessor", code: 10, userInfo: [NSLocalizedDescriptionKey: "Failed to create speed export session"])
         }
 
-        exportSession.outputURL = outputURL
+        exportSession.outputURL = ToolRunner.uniqueURL(outputURL)
         exportSession.outputFileType = .mp4
+        exportSession.audioTimePitchAlgorithm = .spectral // keep voice pitch natural
         await exportSession.export()
 
         if exportSession.status != .completed {
@@ -118,33 +86,44 @@ public enum AudioVideoProcessor {
     }
 
     // MARK: - Join Multiple Videos Sequentially
+    // ponytail: clips are laid end to end at the first clip's size/orientation; mixed sizes need an AVVideoComposition.
     public static func joinVideos(inputURLs: [URL], outputURL: URL) async throws {
-        guard inputURLs.count > 1 else { return }
+        guard inputURLs.count > 1 else {
+            throw NSError(domain: "AudioVideoProcessor", code: 12, userInfo: [NSLocalizedDescriptionKey: "Select at least two videos to join"])
+        }
         let composition = AVMutableComposition()
-        let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-        let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        guard let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw NSError(domain: "AudioVideoProcessor", code: 12, userInfo: [NSLocalizedDescriptionKey: "Failed to create composition tracks"])
+        }
 
         var currentTime = CMTime.zero
-
-        for url in inputURLs {
+        for (index, url) in inputURLs.enumerated() {
             let asset = AVURLAsset(url: url)
             let duration = try await asset.load(.duration)
             let timeRange = CMTimeRange(start: .zero, duration: duration)
 
-            if let videoTrack = try? await asset.loadTracks(withMediaType: .video).first {
-                try? compVideo?.insertTimeRange(timeRange, of: videoTrack, at: currentTime)
+            guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+                throw NSError(domain: "AudioVideoProcessor", code: 1, userInfo: [NSLocalizedDescriptionKey: "No video track in \(url.lastPathComponent)"])
             }
-            if let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first {
-                try? compAudio?.insertTimeRange(timeRange, of: audioTrack, at: currentTime)
+            try compVideo.insertTimeRange(timeRange, of: videoTrack, at: currentTime)
+            if index == 0 {
+                compVideo.preferredTransform = try await videoTrack.load(.preferredTransform)
+            }
+            if let audioTrack = try await asset.loadTracks(withMediaType: .audio).first {
+                try compAudio.insertTimeRange(timeRange, of: audioTrack, at: currentTime)
             }
             currentTime = CMTimeAdd(currentTime, duration)
+        }
+        if compAudio.segments.isEmpty {
+            composition.removeTrack(compAudio)
         }
 
         guard let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
             throw NSError(domain: "AudioVideoProcessor", code: 12, userInfo: [NSLocalizedDescriptionKey: "Failed to create join export session"])
         }
 
-        exportSession.outputURL = outputURL
+        exportSession.outputURL = ToolRunner.uniqueURL(outputURL)
         exportSession.outputFileType = .mp4
         await exportSession.export()
 
@@ -158,58 +137,96 @@ public enum AudioVideoProcessor {
         let asset = AVURLAsset(url: inputURL)
         let duration = try await asset.load(.duration)
         let totalSeconds = CMTimeGetSeconds(duration)
-        guard totalSeconds > 1.0 else { return }
-
-        let halfTime = CMTime(seconds: totalSeconds / 2.0, preferredTimescale: 600)
-        let range1 = CMTimeRange(start: .zero, duration: halfTime)
-        let range2 = CMTimeRange(start: halfTime, duration: CMTimeSubtract(duration, halfTime))
-
-        // Export Part 1
-        if let export1 = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) {
-            export1.outputURL = outputURL1
-            export1.outputFileType = .mp4
-            export1.timeRange = range1
-            await export1.export()
+        guard totalSeconds > 1.0 else {
+            throw NSError(domain: "AudioVideoProcessor", code: 18, userInfo: [NSLocalizedDescriptionKey: "Video is too short to split"])
         }
 
-        // Export Part 2
-        if let export2 = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) {
-            export2.outputURL = outputURL2
-            export2.outputFileType = .mp4
-            export2.timeRange = range2
-            await export2.export()
+        let halfTime = CMTime(seconds: totalSeconds / 2.0, preferredTimescale: 600)
+        let ranges = [
+            (CMTimeRange(start: .zero, duration: halfTime), outputURL1),
+            (CMTimeRange(start: halfTime, duration: CMTimeSubtract(duration, halfTime)), outputURL2)
+        ]
+
+        for (range, url) in ranges {
+            guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
+                throw NSError(domain: "AudioVideoProcessor", code: 19, userInfo: [NSLocalizedDescriptionKey: "Failed to create split export session"])
+            }
+            export.outputURL = ToolRunner.uniqueURL(url)
+            export.outputFileType = .mp4
+            export.timeRange = range
+            await export.export()
+            if export.status != .completed {
+                throw export.error ?? NSError(domain: "AudioVideoProcessor", code: 20, userInfo: [NSLocalizedDescriptionKey: "Split export failed"])
+            }
         }
     }
 
-    // MARK: - Normalize Audio Peak
+    // MARK: - Normalize Audio Loudness
+    /// EBU R128 loudness normalization to -16 LUFS; codec follows `outputURL`'s extension.
     public static func normalizeAudio(inputURL: URL, outputURL: URL) async throws {
-        let asset = AVURLAsset(url: inputURL)
-        guard let exportSession = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
-            throw NSError(domain: "AudioVideoProcessor", code: 14, userInfo: [NSLocalizedDescriptionKey: "Failed to create audio normalization session"])
-        }
-
-        exportSession.outputURL = outputURL
-        exportSession.outputFileType = .m4a
-        await exportSession.export()
-
-        if exportSession.status != .completed {
-            throw exportSession.error ?? NSError(domain: "AudioVideoProcessor", code: 15, userInfo: [NSLocalizedDescriptionKey: "Audio normalization failed"])
-        }
+        let out = ToolRunner.uniqueURL(outputURL)
+        try ToolRunner.ffmpeg(input: inputURL, output: out,
+                              ["-vn", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000"] + audioCodecArgs(for: out))
     }
 
     // MARK: - Convert Audio to Mono
     public static func convertAudioToMono(inputURL: URL, outputURL: URL) async throws {
-        let asset = AVURLAsset(url: inputURL)
-        guard let exportSession = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
-            throw NSError(domain: "AudioVideoProcessor", code: 16, userInfo: [NSLocalizedDescriptionKey: "Failed to create mono export session"])
-        }
+        let out = ToolRunner.uniqueURL(outputURL)
+        try ToolRunner.ffmpeg(input: inputURL, output: out, ["-vn", "-ac", "1"] + audioCodecArgs(for: out))
+    }
 
-        exportSession.outputURL = outputURL
-        exportSession.outputFileType = .m4a
-        await exportSession.export()
+    // MARK: - Audio Visualizer (Audio → Video)
+    /// Renders an animated waveform video (H.264 + AAC) for the audio file.
+    public static func visualizeAudio(inputURL: URL, outputURL: URL) async throws {
+        let out = ToolRunner.uniqueURL(outputURL)
+        try ToolRunner.ffmpeg(input: inputURL, output: out, [
+            "-filter_complex", "[0:a]showwaves=s=1280x720:mode=cline:colors=0xFF8C00,format=yuv420p[v]",
+            "-map", "[v]", "-map", "0:a", "-shortest"
+        ] + videoCodecArgs(for: out, quality: 60) + audioCodecArgs(for: out))
+    }
 
-        if exportSession.status != .completed {
-            throw exportSession.error ?? NSError(domain: "AudioVideoProcessor", code: 17, userInfo: [NSLocalizedDescriptionKey: "Mono export failed"])
+    // MARK: - ffmpeg helpers (synchronous; callers must be off the main thread)
+
+    /// Any audio/video → container implied by `outputURL` (mp4, mov, gif, mp3, m4a, wav, aiff…).
+    static func transcode(inputURL: URL, outputURL: URL) throws {
+        let ext = outputURL.pathExtension.lowercased()
+        let args: [String]
+        if ext == "gif" {
+            args = ["-vf", "fps=12,scale='min(640,iw)':-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse", "-loop", "0"]
+        } else if FileKind.audio.contains(ext) {
+            args = ["-vn", "-map", "0:a:0"] + audioCodecArgs(for: outputURL)
+        } else {
+            args = videoCodecArgs(for: outputURL, quality: 65) + audioCodecArgs(for: outputURL)
         }
+        try ToolRunner.ffmpeg(input: inputURL, output: outputURL, args)
+    }
+
+    /// Same container, lower bitrate.
+    static func compressMedia(inputURL: URL, outputURL: URL) throws {
+        let ext = outputURL.pathExtension.lowercased()
+        let args = FileKind.audio.contains(ext)
+            ? ["-vn"] + audioCodecArgs(for: outputURL, bitrate: "128k")
+            : videoCodecArgs(for: outputURL, quality: 45) + audioCodecArgs(for: outputURL, bitrate: "128k")
+        try ToolRunner.ffmpeg(input: inputURL, output: outputURL, args)
+    }
+
+    static func audioCodecArgs(for outputURL: URL, bitrate: String = "192k") -> [String] {
+        switch outputURL.pathExtension.lowercased() {
+        case "mp3": return ["-c:a", "libmp3lame", "-b:a", bitrate]
+        case "wav": return ["-c:a", "pcm_s16le"]
+        case "aif", "aiff": return ["-c:a", "pcm_s16be"]
+        case "flac": return ["-c:a", "flac"]
+        case "ogg": return ["-c:a", "vorbis", "-strict", "-2", "-b:a", bitrate]
+        default: return ["-c:a", "aac", "-b:a", bitrate] // m4a, aac, mp4, mov, m4v, mkv, avi
+        }
+    }
+
+    /// Hardware H.264 (VideoToolbox); `quality` is 1–100.
+    static func videoCodecArgs(for outputURL: URL, quality: Int) -> [String] {
+        var args = ["-c:v", "h264_videotoolbox", "-q:v", "\(quality)", "-pix_fmt", "yuv420p"]
+        if ["mp4", "mov", "m4v"].contains(outputURL.pathExtension.lowercased()) {
+            args += ["-movflags", "+faststart"]
+        }
+        return args
     }
 }

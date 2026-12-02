@@ -112,6 +112,19 @@ public struct RadialFanWheelView: View {
                             )
                             .shadow(color: Color(red: 0.15, green: 0.20, blue: 0.22, opacity: isHovered ? 0.24 : 0.12), radius: 5, y: 3)
                             .animation(.easeInOut(duration: 0.12), value: isHovered)
+                            // Click support for the wheel opened from the menu / ⌃⌥⌘W (no drag session to hit-test).
+                            .contentShape(FileCraftPetalShape(index: index, totalCount: activeActions.count))
+                            .onHover { hovering in
+                                if hovering {
+                                    model.hoveredAction = action
+                                } else if model.hoveredAction == action {
+                                    model.hoveredAction = nil
+                                }
+                            }
+                            .onTapGesture {
+                                SoundManager.shared.playActionComplete()
+                                onSelectAction?(action, model.sourceURLs)
+                            }
                     }
                     .frame(width: 272, height: 272)
 

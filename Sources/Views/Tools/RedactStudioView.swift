@@ -3,6 +3,7 @@ import AppKit
 
 public struct RedactStudioView: View {
     public let imageURL: URL?
+    @State private var sourceURL: URL?
     @State private var originalImage: NSImage?
 
     @State private var redactionBoxes: [CGRect] = []
@@ -11,9 +12,11 @@ public struct RedactStudioView: View {
 
     @State private var isSaving: Bool = false
     @State private var saveSuccess: Bool = false
+    @State private var errorMessage: String?
 
     public init(imageURL: URL?) {
         self.imageURL = imageURL
+        _sourceURL = State(initialValue: imageURL)
     }
 
     public var body: some View {
@@ -83,11 +86,14 @@ public struct RedactStudioView: View {
                                 }
                         )
                     } else {
-                        Text("No Image Loaded")
-                            .foregroundColor(.secondary)
+                        StudioEmptyState { urls in loadImage(from: urls.first) }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                    Task { loadImage(from: await StudioImageIO.droppedURLs(providers).first) }
+                    return true
+                }
             }
 
             Divider()
@@ -124,6 +130,8 @@ public struct RedactStudioView: View {
                         }
                     }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut("z", modifiers: .command)
+                    .help("Remove the last redaction (⌘Z)")
                     .disabled(redactionBoxes.isEmpty)
 
                     Button("Clear All") {
@@ -134,6 +142,12 @@ public struct RedactStudioView: View {
                 }
 
                 Spacer()
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 11))
+                        .foregroundColor(.red)
+                }
 
                 Button {
                     saveRedactedImage()
@@ -152,6 +166,8 @@ public struct RedactStudioView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
+                .keyboardShortcut("s", modifiers: .command)
+                .help("Save a redacted copy next to the original (⌘S)")
                 .disabled(originalImage == nil || isSaving)
             }
             .padding(18)
@@ -160,48 +176,49 @@ public struct RedactStudioView: View {
         }
         .frame(minWidth: 760, minHeight: 520)
         .onAppear {
-            if let url = imageURL, let img = NSImage(contentsOf: url) {
-                self.originalImage = img
-            }
+            if originalImage == nil { loadImage(from: sourceURL) }
         }
     }
 
+    private func loadImage(from url: URL?) {
+        guard let url else { return }
+        guard let img = NSImage(contentsOf: url) else {
+            errorMessage = "Couldn't open \(url.lastPathComponent)."
+            return
+        }
+        sourceURL = url
+        originalImage = img
+        redactionBoxes.removeAll()
+        saveSuccess = false
+        errorMessage = nil
+    }
+
     private func normalizedRect(from p1: CGPoint, to p2: CGPoint) -> CGRect {
-        let x = min(p1.x, p2.x)
-        let y = min(p1.y, p2.y)
-        let w = abs(p2.x - p1.x)
-        let h = abs(p2.y - p1.y)
-        return CGRect(x: max(0, min(1, x)), y: max(0, min(1, y)), width: min(1, w), height: min(1, h))
+        // Clamp the points (not the size) so a drag past the edge can't extend the box beyond the image.
+        let a = CGPoint(x: max(0, min(1, p1.x)), y: max(0, min(1, p1.y)))
+        let b = CGPoint(x: max(0, min(1, p2.x)), y: max(0, min(1, p2.y)))
+        return CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
     }
 
     private func aspectFitSize(imageSize: CGSize, containerSize: CGSize) -> CGSize {
-        let maxW = containerSize.width - 48
-        let maxH = containerSize.height - 48
+        let maxW = max(1, containerSize.width - 48)
+        let maxH = max(1, containerSize.height - 48)
         let scale = min(maxW / max(1, imageSize.width), maxH / max(1, imageSize.height))
         return CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
     }
 
     private func saveRedactedImage() {
-        guard let sourceURL = imageURL,
+        guard let sourceURL,
               let original = originalImage,
-              let tiff = original.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let cgImg = rep.cgImage else { return }
+              let cgImg = StudioImageIO.cgImage(original) else { return }
 
-        isSaving = true
         let width = cgImg.width
         let height = cgImg.height
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        )!
+        guard let context = StudioImageIO.makeContext(width: width, height: height, colorSpace: cgImg.colorSpace) else {
+            errorMessage = "Couldn't prepare the image for saving."
+            return
+        }
 
         // Draw original image
         context.draw(cgImg, in: CGRect(x: 0, y: 0, width: width, height: height))
@@ -213,45 +230,27 @@ public struct RedactStudioView: View {
             let pixelY = (1.0 - box.origin.y - box.size.height) * CGFloat(height)
             let pixelW = box.size.width * CGFloat(width)
             let pixelH = box.size.height * CGFloat(height)
-            context.fill(CGRect(x: pixelX, y: pixelY, width: pixelW, height: pixelH))
+            // .integral rounds outward so no anti-aliased edge pixels leak the content underneath
+            context.fill(CGRect(x: pixelX, y: pixelY, width: pixelW, height: pixelH).integral)
         }
 
         guard let outputCG = context.makeImage() else {
-            isSaving = false
+            errorMessage = "Couldn't render the redacted image."
             return
         }
 
-        let dir = sourceURL.deletingLastPathComponent()
-        let baseName = sourceURL.deletingPathExtension().lastPathComponent
-        let ext = sourceURL.pathExtension.isEmpty ? "jpg" : sourceURL.pathExtension
-        let outURL = generateUniqueURL(dir: dir, baseName: "\(baseName)_Redacted", ext: ext)
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let redactedNS = NSImage(cgImage: outputCG, size: NSSize(width: width, height: height))
-            if let tiffData = redactedNS.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: tiffData) {
-                let fileType: NSBitmapImageRep.FileType = (ext.lowercased() == "png") ? .png : .jpeg
-                if let data = rep.representation(using: fileType, properties: [:]) {
-                    try? data.write(to: outURL)
-                }
+        // Fresh destination with no source metadata, so EXIF thumbnails/GPS of the original don't survive.
+        isSaving = true
+        saveSuccess = false
+        errorMessage = nil
+        Task {
+            do {
+                _ = try await StudioImageIO.save(outputCG, nextTo: sourceURL, suffix: "redacted")
+                saveSuccess = true
+            } catch {
+                errorMessage = "Save failed: \(error.localizedDescription)"
             }
-
-            DispatchQueue.main.async {
-                self.isSaving = false
-                self.saveSuccess = true
-                SoundManager.shared.playActionComplete()
-                NSWorkspace.shared.activateFileViewerSelecting([outURL])
-            }
+            isSaving = false
         }
-    }
-
-    private func generateUniqueURL(dir: URL, baseName: String, ext: String) -> URL {
-        var out = dir.appendingPathComponent("\(baseName).\(ext)")
-        var counter = 1
-        while FileManager.default.fileExists(atPath: out.path) {
-            out = dir.appendingPathComponent("\(baseName)_\(counter).\(ext)")
-            counter += 1
-        }
-        return out
     }
 }

@@ -7,6 +7,7 @@ public final class RadialFanOverlayController {
 
     private var panel: NSPanel?
     private var currentViewModel: RadialFanViewModel?
+    private var outsideClickMonitor: Any?
 
     private init() {}
 
@@ -63,8 +64,14 @@ public final class RadialFanOverlayController {
         }
 
         overlayPanel.contentView = overlayView
-        overlayPanel.makeKeyAndOrderFront(nil)
+        // Borderless non-activating panel can't become key; order it front without activating the app.
+        overlayPanel.orderFrontRegardless()
         self.panel = overlayPanel
+
+        // Clicks in other apps dismiss the wheel (global mouse monitors need no Accessibility permission).
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated { self?.close() }
+        }
     }
 
     public func switchMode(to mode: ConversionFanMode) {
@@ -72,6 +79,10 @@ public final class RadialFanOverlayController {
     }
 
     public func close() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
         panel?.orderOut(nil)
         panel = nil
         currentViewModel = nil

@@ -5,6 +5,7 @@ public struct SettingsView: View {
     @AppStorage("enableSoundAndHaptics") private var enableSoundAndHaptics: Bool = true
     @AppStorage("enableDragMonitor") private var enableDragMonitor: Bool = true
     @AppStorage("launchAtLogin") private var launchAtLogin: Bool = false
+    @State private var loginItemError: String?
 
     public init() {}
 
@@ -48,12 +49,12 @@ public struct SettingsView: View {
 
             Section("Global Shortcuts") {
                 LabeledContent("Toggle Drop Shelf") {
-                    Text("⌥ ⌘ F")
+                    Text("⌃ ⌥ ⌘ F")
                         .font(.system(.body, design: .monospaced))
                 }
 
                 LabeledContent("Open Radial Wheel") {
-                    Text("⌥ ⌘ W")
+                    Text("⌃ ⌥ ⌘ W")
                         .font(.system(.body, design: .monospaced))
                 }
             }
@@ -66,19 +67,36 @@ public struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 440, height: 320)
+        // The user can remove the login item in System Settings; show the real state, not the stored one.
+        .onAppear {
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+        .alert("Launch at Login", isPresented: Binding(
+            get: { loginItemError != nil },
+            set: { if !$0 { loginItemError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(loginItemError ?? "")
+        }
     }
 
     private func configureLaunchAtLogin(_ enabled: Bool) {
-        if #available(macOS 13.0, *) {
-            do {
-                if enabled {
-                    try SMAppService.mainApp.register()
-                } else {
-                    try SMAppService.mainApp.unregister()
-                }
-            } catch {
-                NSLog("[FileCraft] Failed to set login item: \(error)")
+        let service = SMAppService.mainApp
+        guard (service.status == .enabled) != enabled else { return }
+        do {
+            if enabled {
+                try service.register()
+            } else {
+                try service.unregister()
             }
+            if service.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        } catch {
+            NSLog("[FileCraft] Failed to set login item: \(error)")
+            loginItemError = error.localizedDescription
+            launchAtLogin = service.status == .enabled
         }
     }
 }

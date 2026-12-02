@@ -180,7 +180,7 @@ public struct FloatingShelfView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.primary)
 
-                    Text("Hold Option while dragging files to pop the shelf")
+                    Text("Or drag files, hold ⌃ Control and drop on Float")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -288,8 +288,7 @@ public struct FloatingShelfView: View {
         Task {
             for provider in providers {
                 if let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier),
-                   let data = item as? Data,
-                   let url = URL(dataRepresentation: data, relativeTo: nil) {
+                   let url = (item as? URL) ?? (item as? Data).flatMap({ URL(dataRepresentation: $0, relativeTo: nil) }) {
                     await MainActor.run {
                         groupModel.addFile(url: url)
                         SoundManager.shared.playDropSuccess()
@@ -304,6 +303,7 @@ public struct FloatingShelfView: View {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
+        NSApp.activate(ignoringOtherApps: true) // accessory app: otherwise the panel opens behind other windows
         if panel.runModal() == .OK {
             for url in panel.urls {
                 groupModel.addFile(url: url)

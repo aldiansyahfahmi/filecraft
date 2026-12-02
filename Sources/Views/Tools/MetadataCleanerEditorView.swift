@@ -1,10 +1,21 @@
 import SwiftUI
 import AppKit
+import ImageIO
+
+private struct CleanResult: Identifiable {
+    let id = UUID()
+    let source: URL
+    let output: URL?
+    let removed: [String]
+    let gpsStillPresent: Bool
+    let error: String?
+}
 
 public struct MetadataCleanerEditorView: View {
     @State private var fileURLs: [URL]
+    @State private var inspectedURL: URL?
     @State private var inspectedMetadata: [String: Any] = [:]
-    @State private var cleaningReports: [MetadataReport] = []
+    @State private var cleaningReports: [CleanResult] = []
     @State private var isProcessing: Bool = false
     @State private var completionMessage: String?
 
@@ -54,10 +65,6 @@ public struct MetadataCleanerEditorView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(NSColor.windowBackgroundColor))
-                .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                    handleDrop(providers)
-                    return true
-                }
             } else {
                 HSplitView {
                     // Left: File List
@@ -70,6 +77,7 @@ public struct MetadataCleanerEditorView: View {
                             Spacer()
                         }
                         .contentShape(Rectangle())
+                        .listRowBackground(inspectedURL == url ? Color.accentColor.opacity(0.2) : Color.clear)
                         .onTapGesture {
                             inspectFile(url)
                         }
@@ -78,11 +86,12 @@ public struct MetadataCleanerEditorView: View {
 
                     // Right: Metadata Inspection & Results
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Metadata Inspection")
+                        Text("Metadata Inspection" + (inspectedURL.map { ": \($0.lastPathComponent)" } ?? ""))
                             .font(.system(size: 13, weight: .bold))
+                            .lineLimit(1)
 
                         if inspectedMetadata.isEmpty {
-                            Text("Select an image to inspect its metadata tags.")
+                            Text(inspectedURL == nil ? "Select an image to inspect its metadata tags." : "No readable image metadata in this file.")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                         } else {
@@ -111,15 +120,18 @@ public struct MetadataCleanerEditorView: View {
 
                         if !cleaningReports.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("Cleaned Results:")
+                                Text("Cleaned Results (click to inspect the cleaned copy):")
                                     .font(.system(size: 12, weight: .bold))
                                     .foregroundColor(.green)
 
-                                ForEach(Array(cleaningReports.enumerated()), id: \.offset) { _, report in
-                                    Text("✓ Removed: \(report.strippedKeys.joined(separator: ", "))")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(.secondary)
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ForEach(cleaningReports) { result in
+                                            resultRow(result)
+                                        }
+                                    }
                                 }
+                                .frame(maxHeight: 120)
                             }
                         }
 
@@ -130,10 +142,18 @@ public struct MetadataCleanerEditorView: View {
                             if let msg = completionMessage {
                                 Text(msg)
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(.green)
+                                    .foregroundColor(cleaningReports.contains { $0.error != nil || $0.gpsStillPresent } ? .orange : .green)
                             }
 
                             Spacer()
+
+                            if isProcessing {
+                                ProgressView().controlSize(.small)
+                            } else if cleaningReports.contains(where: { $0.output != nil }) {
+                                Button("Show in Finder") {
+                                    NSWorkspace.shared.activateFileViewerSelecting(cleaningReports.compactMap(\.output))
+                                }
+                            }
 
                             Button {
                                 cleanAllFiles()
@@ -155,6 +175,10 @@ public struct MetadataCleanerEditorView: View {
             }
         }
         .frame(minWidth: 680, minHeight: 460)
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            handleDrop(providers)
+            return true
+        }
         .onAppear {
             if let first = fileURLs.first {
                 inspectFile(first)
@@ -162,7 +186,30 @@ public struct MetadataCleanerEditorView: View {
         }
     }
 
+    @ViewBuilder
+    private func resultRow(_ result: CleanResult) -> some View {
+        Group {
+            if let err = result.error {
+                Text("✗ \(result.source.lastPathComponent): \(err)")
+                    .foregroundColor(.red)
+            } else if result.gpsStillPresent {
+                Text("⚠ \(result.source.lastPathComponent): GPS data still present in the cleaned copy!")
+                    .foregroundColor(.orange)
+            } else {
+                Text("✓ \(result.source.lastPathComponent): " + (result.removed.isEmpty ? "no metadata found" : "removed \(result.removed.joined(separator: ", "))") + " · GPS verified absent")
+                    .foregroundColor(.secondary)
+            }
+        }
+        .font(.system(size: 11))
+        .fixedSize(horizontal: false, vertical: true)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let out = result.output { inspectFile(out) }
+        }
+    }
+
     private func inspectFile(_ url: URL) {
+        inspectedURL = url
         inspectedMetadata = MetadataCleaner.inspect(fileURL: url)
     }
 
@@ -198,31 +245,43 @@ public struct MetadataCleanerEditorView: View {
     }
 
     private func cleanAllFiles() {
-        isProcessing = true
-        var reports: [MetadataReport] = []
-
         let savePanel = NSOpenPanel()
         savePanel.canChooseDirectories = true
         savePanel.canChooseFiles = false
         savePanel.canCreateDirectories = true
         savePanel.prompt = "Choose Destination Folder"
 
-        guard savePanel.runModal() == .OK, let destFolder = savePanel.url else {
-            isProcessing = false
-            return
-        }
+        guard savePanel.runModal() == .OK, let destFolder = savePanel.url else { return }
 
-        for url in fileURLs {
-            let outName = "Cleaned_" + url.lastPathComponent
-            let outURL = destFolder.appendingPathComponent(outName)
-            if let report = try? MetadataCleaner.cleanImage(inputURL: url, outputURL: outURL) {
-                reports.append(report)
+        let inputs = fileURLs
+        isProcessing = true
+        completionMessage = nil
+        cleaningReports = []
+
+        Task {
+            // Off the main actor: re-encoding many photos can take a while.
+            let results = await Task.detached {
+                inputs.map { url -> CleanResult in
+                    let outURL = ToolRunner.uniqueURL(destFolder.appendingPathComponent("Cleaned_" + url.lastPathComponent))
+                    do {
+                        let report = try MetadataCleaner.cleanImage(inputURL: url, outputURL: outURL)
+                        // Verify by reading the written file back rather than trusting the report.
+                        let gpsLeft = MetadataCleaner.inspect(fileURL: outURL)[kCGImagePropertyGPSDictionary as String] != nil
+                        return CleanResult(source: url, output: outURL, removed: report.strippedKeys, gpsStillPresent: gpsLeft, error: nil)
+                    } catch {
+                        return CleanResult(source: url, output: nil, removed: [], gpsStillPresent: false, error: error.localizedDescription)
+                    }
+                }
+            }.value
+
+            cleaningReports = results
+            isProcessing = false
+            let cleaned = results.filter { $0.error == nil }.count
+            let failed = results.count - cleaned
+            completionMessage = "Cleaned \(cleaned) file(s) to \(destFolder.lastPathComponent)" + (failed > 0 ? ", \(failed) failed." : ".")
+            if cleaned > 0 {
+                SoundManager.shared.playActionComplete()
             }
         }
-
-        cleaningReports = reports
-        isProcessing = false
-        completionMessage = "Successfully cleaned \(reports.count) files to \(destFolder.lastPathComponent)!"
-        SoundManager.shared.playActionComplete()
     }
 }

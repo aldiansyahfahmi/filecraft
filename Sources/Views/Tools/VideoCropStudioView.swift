@@ -19,15 +19,14 @@ public enum VideoCropRatio: String, CaseIterable, Identifiable {
 }
 
 public struct VideoCropStudioView: View {
-    public let videoURL: URL?
+    @State private var videoURL: URL?
     @State private var player: AVPlayer?
     @State private var selectedRatio: VideoCropRatio = .square
 
-    @State private var isExporting: Bool = false
-    @State private var exportSuccess: Bool = false
+    @StateObject private var exporter = VideoExportRunner()
 
     public init(videoURL: URL?) {
-        self.videoURL = videoURL
+        _videoURL = State(initialValue: videoURL)
     }
 
     public var body: some View {
@@ -40,8 +39,10 @@ public struct VideoCropStudioView: View {
                         .shadow(color: Color.black.opacity(0.15), radius: 10, y: 4)
                         .padding(24)
                 } else {
-                    Text("Loading video...")
-                        .foregroundColor(.secondary)
+                    VideoDropPlaceholder { url in
+                        videoURL = url
+                        loadPlayer()
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -90,26 +91,18 @@ public struct VideoCropStudioView: View {
                     }
                 }
 
+                Text("Crops from the center of the frame.")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+
                 Spacer()
 
-                Button {
-                    exportCroppedVideo()
-                } label: {
-                    HStack {
-                        if isExporting {
-                            ProgressView().scaleEffect(0.7)
-                        } else if exportSuccess {
-                            Image(systemName: "checkmark.circle.fill")
-                        }
-                        Text(exportSuccess ? "Saved!" : "Crop & Export Video")
-                            .font(.system(size: 13, weight: .bold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .disabled(isExporting)
+                VideoExportFooter(
+                    exporter: exporter,
+                    title: "Crop & Export Video",
+                    disabled: videoURL == nil,
+                    action: exportCroppedVideo
+                )
             }
             .padding(18)
             .frame(width: 260)
@@ -117,96 +110,85 @@ public struct VideoCropStudioView: View {
         }
         .frame(minWidth: 780, minHeight: 520)
         .onAppear {
-            if let u = videoURL {
-                self.player = AVPlayer(url: u)
-            }
+            loadPlayer()
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+
+    private func loadPlayer() {
+        player?.pause()
+        if let u = videoURL {
+            self.player = AVPlayer(url: u)
         }
     }
 
     private func exportCroppedVideo() {
         guard let sourceURL = videoURL else { return }
-        isExporting = true
+        player?.pause()
 
         let dir = sourceURL.deletingLastPathComponent()
         let baseName = sourceURL.deletingPathExtension().lastPathComponent
-        let outURL = generateUniqueURL(dir: dir, baseName: "\(baseName)_Cropped", ext: "mp4")
+        let outURL = ToolRunner.uniqueURL(dir.appendingPathComponent("\(baseName)_Cropped.mp4"))
+        let targetAspect = selectedRatio.targetAspect
 
-        Task {
+        exporter.run(to: outURL) {
             let asset = AVURLAsset(url: sourceURL)
-            guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first else {
-                await MainActor.run { isExporting = false }
-                return
+            guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+                throw ToolRunner.error("No video track found in \(sourceURL.lastPathComponent).")
             }
-
-            let naturalSize = try await videoTrack.load(.naturalSize)
+            let (naturalSize, preferredTransform, fps) = try await videoTrack.load(.naturalSize, .preferredTransform, .nominalFrameRate)
             let duration = try await asset.load(.duration)
 
-            var targetW = naturalSize.width
-            var targetH = naturalSize.height
-
-            if selectedRatio == .square {
-                let side = min(naturalSize.width, naturalSize.height)
-                targetW = side
-                targetH = side
-            } else if selectedRatio == .vertical {
-                targetW = min(naturalSize.width, naturalSize.height * (9.0 / 16.0))
-                targetH = targetW * (16.0 / 9.0)
+            // Frame as displayed: rotated iPhone videos store landscape pixels plus a 90° transform.
+            let displayRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
+            var cropW = displayRect.width
+            var cropH = displayRect.height
+            if cropW / cropH > targetAspect {
+                cropW = cropH * targetAspect
+            } else {
+                cropH = cropW / targetAspect
             }
+            // H.264/HEVC encoders need even dimensions.
+            cropW = floor(cropW / 2) * 2
+            cropH = floor(cropH / 2) * 2
 
             let composition = AVMutableComposition()
-            let compTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
             let timeRange = CMTimeRange(start: .zero, duration: duration)
-            try? compTrack?.insertTimeRange(timeRange, of: videoTrack, at: .zero)
+            guard let compTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw ToolRunner.error("Could not prepare the video track.")
+            }
+            try compTrack.insertTimeRange(timeRange, of: videoTrack, at: .zero)
 
-            if let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first {
-                let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-                try? compAudio?.insertTimeRange(timeRange, of: audioTrack, at: .zero)
+            if let audioTrack = try await asset.loadTracks(withMediaType: .audio).first,
+               let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                try compAudio.insertTimeRange(timeRange, of: audioTrack, at: .zero)
             }
 
             let videoComp = AVMutableVideoComposition()
-            videoComp.renderSize = CGSize(width: targetW, height: targetH)
-            videoComp.frameDuration = CMTime(value: 1, timescale: 30)
+            videoComp.renderSize = CGSize(width: cropW, height: cropH)
+            videoComp.frameDuration = CMTime(value: 1, timescale: fps > 0 ? CMTimeScale(fps.rounded()) : 30)
 
             let instruction = AVMutableVideoCompositionInstruction()
             instruction.timeRange = timeRange
 
-            let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compTrack!)
-            let offsetX = (targetW - naturalSize.width) / 2.0
-            let offsetY = (targetH - naturalSize.height) / 2.0
-            let transform = CGAffineTransform(translationX: offsetX, y: offsetY)
+            // Rotate upright, move to the origin, then center the crop window.
+            let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compTrack)
+            let transform = preferredTransform.concatenating(CGAffineTransform(
+                translationX: -displayRect.minX - (displayRect.width - cropW) / 2,
+                y: -displayRect.minY - (displayRect.height - cropH) / 2
+            ))
             layerInstruction.setTransform(transform, at: .zero)
             instruction.layerInstructions = [layerInstruction]
             videoComp.instructions = [instruction]
 
-            guard let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
-                await MainActor.run { isExporting = false }
-                return
+            guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+                throw ToolRunner.error("This video can't be exported to MP4.")
             }
-
-            exportSession.outputURL = outURL
-            exportSession.outputFileType = .mp4
-            exportSession.videoComposition = videoComp
-
-            await exportSession.export()
-
-            await MainActor.run {
-                self.isExporting = false
-                if exportSession.status == .completed {
-                    self.exportSuccess = true
-                    SoundManager.shared.playActionComplete()
-                    NSWorkspace.shared.activateFileViewerSelecting([outURL])
-                }
-            }
+            session.videoComposition = videoComp
+            return session
         }
-    }
-
-    private func generateUniqueURL(dir: URL, baseName: String, ext: String) -> URL {
-        var out = dir.appendingPathComponent("\(baseName).\(ext)")
-        var counter = 1
-        while FileManager.default.fileExists(atPath: out.path) {
-            out = dir.appendingPathComponent("\(baseName)_\(counter).\(ext)")
-            counter += 1
-        }
-        return out
     }
 }

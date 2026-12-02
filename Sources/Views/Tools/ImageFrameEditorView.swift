@@ -3,6 +3,8 @@ import AppKit
 
 public struct ImageFrameEditorView: View {
     @State private var sourceImage: NSImage?
+    /// Downscaled copy (pixel-sized) re-rendered on every slider tick; full res only on export.
+    @State private var previewSource: NSImage?
     @State private var selectedPreset: FrameGradientPreset = FrameGradientPreset.presets[0]
     @State private var padding: CGFloat = 48
     @State private var cornerRadius: CGFloat = 16
@@ -10,6 +12,9 @@ public struct ImageFrameEditorView: View {
     @State private var canvasRatio: FrameCanvasRatio = .auto
     @State private var renderedMockup: NSImage?
     @State private var statusMessage: String?
+    @State private var errorMessage: String?
+
+    private static let previewMaxPixels: CGFloat = 1400
 
     public init(initialImage: NSImage? = nil) {
         _sourceImage = State(initialValue: initialImage)
@@ -43,7 +48,12 @@ public struct ImageFrameEditorView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
-                if let msg = statusMessage {
+                if let msg = errorMessage {
+                    Text(msg)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.red)
+                        .padding(.bottom, 8)
+                } else if let msg = statusMessage {
                     Text(msg)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.green)
@@ -54,16 +64,8 @@ public struct ImageFrameEditorView: View {
             .background(Color(NSColor.windowBackgroundColor))
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
                 Task {
-                    for provider in providers {
-                        if let item = try? await provider.loadItem(forTypeIdentifier: "public.file-url"),
-                           let data = item as? Data,
-                           let url = URL(dataRepresentation: data, relativeTo: nil),
-                           let img = NSImage(contentsOf: url) {
-                            await MainActor.run {
-                                sourceImage = img
-                                updateMockup()
-                            }
-                        }
+                    if let url = await StudioImageIO.droppedURLs(providers).first {
+                        loadImage(from: url)
                     }
                 }
                 return true
@@ -102,6 +104,9 @@ public struct ImageFrameEditorView: View {
                                     selectedPreset = preset
                                     updateMockup()
                                 }
+                                .help(preset.name)
+                                .accessibilityLabel(preset.name)
+                                .accessibilityAddTraits(.isButton)
                         }
                     }
                 }
@@ -133,9 +138,7 @@ public struct ImageFrameEditorView: View {
                         }
                         .font(.system(size: 11, weight: .medium))
 
-                        Slider(value: $padding, in: 16...120, step: 4) { _ in
-                            updateMockup()
-                        }
+                        Slider(value: $padding, in: 16...120, step: 4)
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -146,9 +149,7 @@ public struct ImageFrameEditorView: View {
                         }
                         .font(.system(size: 11, weight: .medium))
 
-                        Slider(value: $cornerRadius, in: 0...48, step: 2) { _ in
-                            updateMockup()
-                        }
+                        Slider(value: $cornerRadius, in: 0...48, step: 2)
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -159,9 +160,7 @@ public struct ImageFrameEditorView: View {
                         }
                         .font(.system(size: 11, weight: .medium))
 
-                        Slider(value: $shadowRadius, in: 0...64, step: 2) { _ in
-                            updateMockup()
-                        }
+                        Slider(value: $shadowRadius, in: 0...64, step: 2)
                     }
                 }
 
@@ -180,6 +179,8 @@ public struct ImageFrameEditorView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
                 .controlSize(.large)
+                .keyboardShortcut("s", modifiers: .command)
+                .help("Export the framed image as PNG (⌘S)")
                 .disabled(renderedMockup == nil)
             }
             .padding(20)
@@ -188,46 +189,97 @@ public struct ImageFrameEditorView: View {
         }
         .frame(minWidth: 760, minHeight: 520)
         .onAppear {
+            makePreviewSource()
             updateMockup()
         }
+        // live updates while dragging (Slider's editing callback only fires on press/release)
+        .onChange(of: padding) { _ in updateMockup() }
+        .onChange(of: cornerRadius) { _ in updateMockup() }
+        .onChange(of: shadowRadius) { _ in updateMockup() }
     }
 
-    private func updateMockup() {
-        guard let source = sourceImage else { return }
-        renderedMockup = ImageProcessor.generateMockup(
+    /// Mockup of `source` (an NSImage whose point size == its pixel size). Slider values are in
+    /// points of the original image, so they're scaled to keep the look identical at any resolution.
+    private func mockup(from source: NSImage) -> NSImage? {
+        guard let original = sourceImage, original.size.width > 0 else { return nil }
+        let scale = source.size.width / original.size.width
+        return ImageProcessor.generateMockup(
             sourceImage: source,
             gradientPreset: selectedPreset,
-            padding: padding,
-            cornerRadius: cornerRadius,
-            shadowRadius: shadowRadius,
+            padding: padding * scale,
+            cornerRadius: cornerRadius * scale,
+            shadowRadius: shadowRadius * scale,
             canvasRatio: canvasRatio
         )
     }
 
+    private func updateMockup() {
+        guard let source = previewSource ?? sourceImage else { return }
+        renderedMockup = mockup(from: source)
+    }
+
+    private func makePreviewSource() {
+        guard let img = sourceImage, let cg = StudioImageIO.cgImage(img) else {
+            previewSource = nil
+            return
+        }
+        let scale = min(1, Self.previewMaxPixels / CGFloat(max(cg.width, cg.height)))
+        let w = Int((CGFloat(cg.width) * scale).rounded())
+        let h = Int((CGFloat(cg.height) * scale).rounded())
+        guard let ctx = StudioImageIO.makeContext(width: w, height: h, colorSpace: cg.colorSpace) else { return }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        previewSource = ctx.makeImage().map { NSImage(cgImage: $0, size: NSSize(width: w, height: h)) }
+    }
+
+    private func loadImage(from url: URL) {
+        guard let img = NSImage(contentsOf: url) else {
+            errorMessage = "Couldn't open \(url.lastPathComponent)."
+            return
+        }
+        sourceImage = img
+        statusMessage = nil
+        errorMessage = nil
+        makePreviewSource()
+        updateMockup()
+    }
+
     private func selectImagePrompt() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        if panel.runModal() == .OK, let url = panel.url, let img = NSImage(contentsOf: url) {
-            sourceImage = img
-            updateMockup()
+        if let url = StudioImageIO.openPanel().first {
+            loadImage(from: url)
         }
     }
 
     private func exportMockup() {
-        guard let mockup = renderedMockup,
-              let tiffData = mockup.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiffData),
-              let pngData = bitmap.representation(using: .png, properties: [:]) else {
-            return
-        }
+        guard let img = sourceImage, let cg = StudioImageIO.cgImage(img) else { return }
 
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "Mockup.png"
-        if panel.runModal() == .OK, let url = panel.url {
-            try? pngData.write(to: url)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        // Render at the source's full pixel size, then rasterize 1 pt = 1 px
+        // (NSImage.lockFocus would otherwise follow the screen's backing scale).
+        let fullRes = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        guard let framed = mockup(from: fullRes),
+              let ctx = StudioImageIO.makeContext(width: Int(framed.size.width.rounded()), height: Int(framed.size.height.rounded())) else {
+            errorMessage = "Couldn't render the framed image."
+            return
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        framed.draw(in: NSRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
+        NSGraphicsContext.restoreGraphicsState()
+
+        do {
+            guard let output = ctx.makeImage() else { throw CocoaError(.fileWriteUnknown) }
+            try StudioImageIO.write(output, to: url)
+            errorMessage = nil
             statusMessage = "Exported to \(url.lastPathComponent)!"
             SoundManager.shared.playActionComplete()
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            errorMessage = "Export failed: \(error.localizedDescription)"
         }
     }
 }

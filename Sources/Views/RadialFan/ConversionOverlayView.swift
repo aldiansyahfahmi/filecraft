@@ -9,7 +9,6 @@ public final class ConversionOverlayView: NSView {
     private var hostingView: NSHostingView<RadialFanWheelView>?
     private var currentHoveredAction: RadialPetalAction? = nil
     private var isHoveringCenter: Bool = false
-    private var lastActiveAction: RadialPetalAction? = nil
 
     public static let wheelCenterInAppKit = CGPoint(x: 180.0, y: 186.0)
 
@@ -66,29 +65,33 @@ public final class ConversionOverlayView: NSView {
 
     public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         let (dropAction, isCenter) = hitTestWheel(at: sender.draggingLocation)
-        let resolvedAction = dropAction ?? self.currentHoveredAction ?? self.lastActiveAction
+        // Only the petal under the drop point counts; falling back to the last-hovered petal fired actions
+        // for drops on the hint pill or panel corners.
+        let resolvedAction = dropAction ?? self.currentHoveredAction
 
         let pboard = sender.draggingPasteboard
-        var urls = (pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL]) ?? []
+        var urls = (pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
         if urls.isEmpty {
             urls = model.sourceURLs
         }
 
         NSLog("[FileCraft] performDragOperation: dropAction=\(String(describing: dropAction)), resolvedAction=\(String(describing: resolvedAction)), isCenter=\(isCenter), urlsCount=\(urls.count)")
 
-        if let action = resolvedAction {
-            SoundManager.shared.playActionComplete()
-            onSelectAction?(action, urls)
-            return true
-        } else if isCenter || self.isHoveringCenter {
-            SoundManager.shared.playActionComplete()
-            onSelectAction?(.floatShelf, urls)
-            return true
-        } else {
-            // Dropped outside all petals and outside center - cancel cleanly
-            onDismiss?()
-            return false
+        // Dispatch after the drop returns: actions may run modal panels (Move, AirDrop) and closing the
+        // panel tears down this view, neither of which is safe inside the drag session callback.
+        let selected: RadialPetalAction? = resolvedAction ?? ((isCenter || self.isHoveringCenter) ? .floatShelf : nil)
+        Task { @MainActor [weak self] in
+            if let action = selected {
+                self?.onSelectAction?(action, urls)
+            } else {
+                // Dropped outside all petals and outside center - cancel cleanly
+                self?.onDismiss?()
+            }
         }
+        if selected != nil {
+            SoundManager.shared.playActionComplete()
+        }
+        return selected != nil
     }
 
     // MARK: - Hit-Testing & Hover Feedback
@@ -97,9 +100,6 @@ public final class ConversionOverlayView: NSView {
         let (action, isCenter) = hitTestWheel(at: windowPoint)
         self.currentHoveredAction = action
         self.isHoveringCenter = isCenter
-        if let action = action {
-            self.lastActiveAction = action
-        }
 
         // Synchronously update model for responsive SwiftUI animations
         if self.model.hoveredAction != action {

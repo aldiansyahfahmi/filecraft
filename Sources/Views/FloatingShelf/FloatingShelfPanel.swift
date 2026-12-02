@@ -14,12 +14,15 @@ public final class FloatingShelfPanel {
 
     public func show(near point: CGPoint? = nil) {
         if let existing = panel {
-            existing.orderFront(nil)
+            existing.orderFrontRegardless()
             return
         }
 
-        let screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
-        let screenOrigin = NSScreen.main?.visibleFrame.origin ?? .zero
+        // Open on the display under the cursor, not always the main one.
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        let screenSize = screen?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
+        let screenOrigin = screen?.visibleFrame.origin ?? .zero
 
         // Default to right edge of main display
         let panelWidth: CGFloat = 290
@@ -41,6 +44,10 @@ public final class FloatingShelfPanel {
         shelfPanel.backgroundColor = .clear
         shelfPanel.hasShadow = false
         shelfPanel.level = .floating
+        // NSPanel hides on deactivate by default: after any FileCraft window lost focus the shelf vanished
+        // while `panel` stayed non-nil, so the next toggle "closed" an invisible shelf.
+        shelfPanel.hidesOnDeactivate = false
+        shelfPanel.isReleasedWhenClosed = false
         shelfPanel.isMovableByWindowBackground = true
         shelfPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
@@ -55,7 +62,7 @@ public final class FloatingShelfPanel {
         )
 
         shelfPanel.contentView = NSHostingView(rootView: view)
-        shelfPanel.makeKeyAndOrderFront(nil)
+        shelfPanel.orderFrontRegardless()
         self.panel = shelfPanel
     }
 

@@ -1,5 +1,6 @@
 #!/bin/bash
-set -e
+set -euo pipefail
+cd "$(dirname "$0")"
 
 APP_NAME="FileCraft.app"
 BUNDLE_DIR="build/$APP_NAME"
@@ -15,6 +16,9 @@ mkdir -p "$BUNDLE_DIR/Contents/Resources"
 
 if [ -d "Resources" ]; then
     cp -R Resources/* "$BUNDLE_DIR/Contents/Resources/"
+fi
+if [ -d "$BUNDLE_DIR/Contents/Resources/Tools" ]; then
+    chmod +x "$BUNDLE_DIR"/Contents/Resources/Tools/*
 fi
 
 cp .build/release/FileCraft "$BUNDLE_DIR/Contents/MacOS/FileCraft"
@@ -55,8 +59,20 @@ cat << 'EOF' > "$BUNDLE_DIR/Contents/Info.plist"
     <string>NSApplication</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2025 FileCraft. All rights reserved.</string>
 </dict>
 </plist>
 EOF
+
+echo "==> Ad-hoc signing (bundled tools first, then the app)..."
+# Strip Finder/quarantine xattrs: codesign rejects "detritus", and quarantined helpers won't launch.
+xattr -cr "$BUNDLE_DIR"
+if [ -d "$BUNDLE_DIR/Contents/Resources/Tools" ]; then
+    # --deep does not descend into Contents/Resources, so sign the helper binaries explicitly.
+    codesign --force --sign - "$BUNDLE_DIR"/Contents/Resources/Tools/*
+fi
+codesign --force --deep --sign - "$BUNDLE_DIR"
+codesign --verify --deep --strict "$BUNDLE_DIR"
 
 echo "==> App bundle created successfully at $BUNDLE_DIR"

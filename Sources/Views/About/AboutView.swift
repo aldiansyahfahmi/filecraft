@@ -26,7 +26,7 @@ public struct AboutView: View {
                 Text("FileCraft")
                     .font(.system(size: 20, weight: .heavy, design: .rounded))
 
-                Text("Version 2.0.2 • Pro File Actions & Conversions")
+                Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.2") • Pro File Actions & Conversions")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
             }

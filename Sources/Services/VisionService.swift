@@ -10,34 +10,17 @@ public struct RecognizedBarcode: Sendable {
 public enum VisionService {
 
     // MARK: - Detect Barcodes / QR Codes
+    // perform(_:) is synchronous, so results are read straight off the request (no continuation that
+    // could be resumed twice when Vision both calls the completion handler and throws).
     public static func detectBarcodes(in image: NSImage) async -> [RecognizedBarcode] {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return []
         }
-
-        return await withCheckedContinuation { continuation in
-            let request = VNDetectBarcodesRequest { req, error in
-                guard error == nil, let results = req.results as? [VNBarcodeObservation] else {
-                    continuation.resume(returning: [])
-                    return
-                }
-
-                let barcodes = results.compactMap { obs -> RecognizedBarcode? in
-                    guard let payload = obs.payloadStringValue else { return nil }
-                    return RecognizedBarcode(
-                        payload: payload,
-                        symbology: obs.symbology.rawValue
-                    )
-                }
-                continuation.resume(returning: barcodes)
-            }
-
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(returning: [])
-            }
+        let request = VNDetectBarcodesRequest()
+        try? VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
+        return (request.results ?? []).compactMap { obs -> RecognizedBarcode? in
+            guard let payload = obs.payloadStringValue else { return nil }
+            return RecognizedBarcode(payload: payload, symbology: obs.symbology.rawValue)
         }
     }
 
@@ -46,31 +29,12 @@ public enum VisionService {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return ""
         }
-
-        return await withCheckedContinuation { continuation in
-            let request = VNRecognizeTextRequest { req, error in
-                guard error == nil, let results = req.results as? [VNRecognizedTextObservation] else {
-                    continuation.resume(returning: "")
-                    return
-                }
-
-                let recognizedStrings = results.compactMap { observation in
-                    observation.topCandidates(1).first?.string
-                }
-
-                continuation.resume(returning: recognizedStrings.joined(separator: "\n"))
-            }
-
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(returning: "")
-            }
-        }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
+        try? VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
     }
 
     // MARK: - Generate QR Code

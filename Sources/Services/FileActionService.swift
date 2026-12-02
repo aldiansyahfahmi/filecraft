@@ -40,11 +40,14 @@ public enum FileActionService {
         if openPanel.runModal() == .OK, let targetDir = openPanel.url {
             var movedURLs: [URL] = []
             for url in urls {
-                let destURL = targetDir.appendingPathComponent(url.lastPathComponent)
+                // Already there: deleting the "existing destination" would delete the source itself.
+                if url.deletingLastPathComponent().standardizedFileURL == targetDir.standardizedFileURL {
+                    movedURLs.append(url)
+                    continue
+                }
+                // Never replace a file in the destination: "name 2.ext" instead.
+                let destURL = ToolRunner.uniqueURL(targetDir.appendingPathComponent(url.lastPathComponent))
                 do {
-                    if FileManager.default.fileExists(atPath: destURL.path) {
-                        try FileManager.default.removeItem(at: destURL)
-                    }
                     try FileManager.default.moveItem(at: url, to: destURL)
                     movedURLs.append(destURL)
                 } catch {

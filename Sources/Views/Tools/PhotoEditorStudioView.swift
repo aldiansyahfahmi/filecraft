@@ -3,26 +3,36 @@ import AppKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
+private struct PhotoAdjustments: Equatable, Sendable {
+    var brightness: Double = 0.0     // -0.5 .. 0.5
+    var contrast: Double = 1.0       // 0.5 .. 1.8
+    var saturation: Double = 1.0     // 0.0 .. 2.0
+    var rotationDegrees: Double = 0.0
+    var isFlippedHorizontal: Bool = false
+    var isFlippedVertical: Bool = false
+}
+
 public struct PhotoEditorStudioView: View {
     public let imageURL: URL?
-    @State private var originalImage: NSImage?
+    @State private var sourceURL: URL?
+    /// Full-resolution, orientation-applied pixels; only rendered on export.
+    @State private var originalImage: CGImage?
+    /// Downscaled copy the sliders work on.
+    @State private var previewSource: CGImage?
     @State private var previewImage: NSImage?
 
-    // Adjustments
-    @State private var brightness: Double = 0.0     // -1.0 .. 1.0
-    @State private var contrast: Double = 1.0       // 0.5 .. 2.0
-    @State private var saturation: Double = 1.0     // 0.0 .. 2.0
-    @State private var rotationDegrees: Double = 0.0
-    @State private var isFlippedHorizontal: Bool = false
-    @State private var isFlippedVertical: Bool = false
+    @State private var adjustments = PhotoAdjustments()
 
     @State private var isSaving: Bool = false
     @State private var saveSuccess: Bool = false
+    @State private var errorMessage: String?
 
-    private let ciContext = CIContext()
+    private static let ciContext = CIContext()
+    private static let previewMaxPixels: CGFloat = 1600
 
     public init(imageURL: URL?) {
         self.imageURL = imageURL
+        _sourceURL = State(initialValue: imageURL)
     }
 
     public var body: some View {
@@ -38,17 +48,14 @@ public struct PhotoEditorStudioView: View {
                         .padding(24)
                         .shadow(color: Color.black.opacity(0.18), radius: 16, y: 6)
                 } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "photo")
-                            .font(.system(size: 40))
-                            .foregroundColor(.secondary)
-                        Text("No Image Loaded")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.secondary)
-                    }
+                    StudioEmptyState { urls in loadImage(from: urls.first) }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                Task { loadImage(from: await StudioImageIO.droppedURLs(providers).first) }
+                return true
+            }
 
             Divider()
 
@@ -63,7 +70,7 @@ public struct PhotoEditorStudioView: View {
                         .font(.system(size: 15, weight: .bold))
                     Spacer()
                     Button("Reset") {
-                        resetAdjustments()
+                        adjustments = PhotoAdjustments()
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 11))
@@ -73,9 +80,9 @@ public struct PhotoEditorStudioView: View {
 
                 // Sliders
                 VStack(alignment: .leading, spacing: 14) {
-                    sliderRow(title: "Brightness", value: $brightness, range: -0.5...0.5, defaultValue: 0.0)
-                    sliderRow(title: "Contrast", value: $contrast, range: 0.5...1.8, defaultValue: 1.0)
-                    sliderRow(title: "Saturation", value: $saturation, range: 0.0...2.0, defaultValue: 1.0)
+                    sliderRow(title: "Brightness", value: $adjustments.brightness, range: -0.5...0.5)
+                    sliderRow(title: "Contrast", value: $adjustments.contrast, range: 0.5...1.8)
+                    sliderRow(title: "Saturation", value: $adjustments.saturation, range: 0.0...2.0)
                 }
 
                 Divider()
@@ -88,33 +95,41 @@ public struct PhotoEditorStudioView: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            rotationDegrees = (rotationDegrees + 90.0).truncatingRemainder(dividingBy: 360.0)
-                            applyFilters()
+                            adjustments.rotationDegrees = (adjustments.rotationDegrees + 90.0).truncatingRemainder(dividingBy: 360.0)
                         } label: {
                             Label("Rotate 90°", systemImage: "rotate.right")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
+                        .help("Rotate 90° clockwise")
 
                         Button {
-                            isFlippedHorizontal.toggle()
-                            applyFilters()
+                            adjustments.isFlippedHorizontal.toggle()
                         } label: {
                             Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
                         }
                         .buttonStyle(.bordered)
+                        .help("Flip horizontally")
+                        .accessibilityLabel("Flip horizontally")
 
                         Button {
-                            isFlippedVertical.toggle()
-                            applyFilters()
+                            adjustments.isFlippedVertical.toggle()
                         } label: {
                             Image(systemName: "arrow.up.and.down.righttriangle.up.righttriangle.down")
                         }
                         .buttonStyle(.bordered)
+                        .help("Flip vertically")
+                        .accessibilityLabel("Flip vertically")
                     }
                 }
 
                 Spacer()
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 11))
+                        .foregroundColor(.red)
+                }
 
                 // Save Action
                 Button {
@@ -135,7 +150,9 @@ public struct PhotoEditorStudioView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
-                .disabled(previewImage == nil || isSaving)
+                .keyboardShortcut("s", modifiers: .command)
+                .help("Save an edited copy next to the original (⌘S)")
+                .disabled(originalImage == nil || isSaving)
             }
             .padding(18)
             .frame(width: 280)
@@ -143,11 +160,15 @@ public struct PhotoEditorStudioView: View {
         }
         .frame(minWidth: 760, minHeight: 520)
         .onAppear {
-            loadImage()
+            if originalImage == nil { loadImage(from: sourceURL) }
+        }
+        .onChange(of: adjustments) { _ in
+            saveSuccess = false
+            updatePreview()
         }
     }
 
-    private func sliderRow(title: String, value: Binding<Double>, range: ClosedRange<Double>, defaultValue: Double) -> some View {
+    private func sliderRow(title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
@@ -159,97 +180,81 @@ public struct PhotoEditorStudioView: View {
             }
             Slider(value: value, in: range) {
                 Text(title)
-            } onEditingChanged: { _ in
-                applyFilters()
             }
         }
     }
 
-    private func resetAdjustments() {
-        brightness = 0.0
-        contrast = 1.0
-        saturation = 1.0
-        rotationDegrees = 0.0
-        isFlippedHorizontal = false
-        isFlippedVertical = false
-        previewImage = originalImage
+    private func loadImage(from url: URL?) {
+        guard let url else { return }
+        guard let img = NSImage(contentsOf: url), let cg = StudioImageIO.cgImage(img) else {
+            errorMessage = "Couldn't open \(url.lastPathComponent)."
+            return
+        }
+        sourceURL = url
+        originalImage = cg
+
+        let scale = min(1, Self.previewMaxPixels / CGFloat(max(cg.width, cg.height)))
+        let small = CIImage(cgImage: cg).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        previewSource = Self.ciContext.createCGImage(small, from: small.extent.integral) ?? cg
+
+        adjustments = PhotoAdjustments()
+        saveSuccess = false
+        errorMessage = nil
+        updatePreview()
     }
 
-    private func loadImage() {
-        guard let url = imageURL, let img = NSImage(contentsOf: url) else { return }
-        self.originalImage = img
-        self.previewImage = img
+    private func updatePreview() {
+        guard let source = previewSource,
+              let cg = Self.render(source, adjustments) else { return }
+        previewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
-    private func applyFilters() {
-        guard let original = originalImage,
-              let tiff = original.tiffRepresentation,
-              let ciInput = CIImage(data: tiff) else { return }
-
+    nonisolated private static func render(_ source: CGImage, _ adj: PhotoAdjustments) -> CGImage? {
         // 1. Color Controls (Brightness, Contrast, Saturation)
-        let filter = CIFilter(name: "CIColorControls")!
-        filter.setValue(ciInput, forKey: kCIInputImageKey)
-        filter.setValue(brightness, forKey: kCIInputBrightnessKey)
-        filter.setValue(contrast, forKey: kCIInputContrastKey)
-        filter.setValue(saturation, forKey: kCIInputSaturationKey)
+        var output = CIImage(cgImage: source).applyingFilter("CIColorControls", parameters: [
+            kCIInputBrightnessKey: adj.brightness,
+            kCIInputContrastKey: adj.contrast,
+            kCIInputSaturationKey: adj.saturation
+        ])
 
-        guard var output = filter.outputImage else { return }
-
-        // 2. Transform (Rotation & Flip)
-        var transform = CGAffineTransform.identity
-        if rotationDegrees != 0 {
-            transform = transform.rotated(by: CGFloat(rotationDegrees * .pi / 180.0))
+        // 2. Rotate clockwise (CI is y-up, so negative angle), then flip in the rotated (on-screen) axes
+        if adj.rotationDegrees != 0 {
+            output = output.transformed(by: CGAffineTransform(rotationAngle: CGFloat(-adj.rotationDegrees * .pi / 180.0)))
         }
-        if isFlippedHorizontal {
-            transform = transform.scaledBy(x: -1, y: 1)
+        if adj.isFlippedHorizontal {
+            output = output.transformed(by: CGAffineTransform(scaleX: -1, y: 1))
         }
-        if isFlippedVertical {
-            transform = transform.scaledBy(x: 1, y: -1)
-        }
-        if transform != .identity {
-            output = output.transformed(by: transform)
+        if adj.isFlippedVertical {
+            output = output.transformed(by: CGAffineTransform(scaleX: 1, y: -1))
         }
 
-        if let cgImg = ciContext.createCGImage(output, from: output.extent) {
-            let newImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
-            self.previewImage = newImg
-        }
+        // Rotation leaves float noise in the extent; round so we don't gain a transparent edge row.
+        let e = output.extent
+        let rect = CGRect(x: e.minX.rounded(), y: e.minY.rounded(), width: e.width.rounded(), height: e.height.rounded())
+        let space = source.colorSpace.flatMap { $0.model == .rgb ? $0 : nil }
+            ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        return ciContext.createCGImage(output, from: rect, format: .RGBA8, colorSpace: space)
     }
 
     private func saveEditedImage() {
-        guard let img = previewImage, let sourceURL = imageURL else { return }
+        guard let original = originalImage, let sourceURL else { return }
+        let adj = adjustments
         isSaving = true
+        saveSuccess = false
+        errorMessage = nil
 
-        let dir = sourceURL.deletingLastPathComponent()
-        let baseName = sourceURL.deletingPathExtension().lastPathComponent
-        let ext = sourceURL.pathExtension.isEmpty ? "jpg" : sourceURL.pathExtension
-        let outURL = generateUniqueURL(dir: dir, baseName: "\(baseName)_Edited", ext: ext)
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            if let tiff = img.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: tiff) {
-                let fileType: NSBitmapImageRep.FileType = (ext.lowercased() == "png") ? .png : .jpeg
-                if let data = rep.representation(using: fileType, properties: [:]) {
-                    try? data.write(to: outURL)
+        Task {
+            do {
+                // Full-resolution render happens off the main thread; preview stays downscaled.
+                guard let output = await Task.detached(priority: .userInitiated, operation: { Self.render(original, adj) }).value else {
+                    throw CocoaError(.fileWriteUnknown)
                 }
+                _ = try await StudioImageIO.save(output, nextTo: sourceURL, suffix: "edited")
+                saveSuccess = true
+            } catch {
+                errorMessage = "Save failed: \(error.localizedDescription)"
             }
-
-            DispatchQueue.main.async {
-                self.isSaving = false
-                self.saveSuccess = true
-                SoundManager.shared.playActionComplete()
-                NSWorkspace.shared.activateFileViewerSelecting([outURL])
-            }
+            isSaving = false
         }
-    }
-
-    private func generateUniqueURL(dir: URL, baseName: String, ext: String) -> URL {
-        var out = dir.appendingPathComponent("\(baseName).\(ext)")
-        var counter = 1
-        while FileManager.default.fileExists(atPath: out.path) {
-            out = dir.appendingPathComponent("\(baseName)_\(counter).\(ext)")
-            counter += 1
-        }
-        return out
     }
 }

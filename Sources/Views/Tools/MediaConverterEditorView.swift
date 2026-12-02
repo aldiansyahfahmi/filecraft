@@ -7,7 +7,9 @@ public struct MediaConverterEditorView: View {
     @State private var compressionQuality: Double = 0.85
     @State private var isConverting: Bool = false
     @State private var progressText: String?
-    @State private var successCount: Int = 0
+    @State private var failures: [String] = []
+    @State private var outputURLs: [URL] = []
+    @State private var conversionTask: Task<Void, Never>?
 
     public init(initialURLs: [URL] = []) {
         _fileURLs = State(initialValue: initialURLs)
@@ -74,6 +76,8 @@ public struct MediaConverterEditorView: View {
                                             .foregroundColor(.secondary)
                                     }
                                     .buttonStyle(.plain)
+                                    .help("Remove from list")
+                                    .disabled(isConverting)
                                 }
                             }
                         }
@@ -98,10 +102,10 @@ public struct MediaConverterEditorView: View {
                                 Text(format.rawValue).tag(format)
                             }
                         }
-                        .pickerStyle(.segmented)
+                        .labelsHidden()
                     }
 
-                    if selectedFormat == .jpeg || selectedFormat == .heic {
+                    if selectedFormat == .jpeg || selectedFormat == .heic || selectedFormat == .webp {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Text("Quality / Compression")
@@ -120,6 +124,28 @@ public struct MediaConverterEditorView: View {
                         Text(prog)
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.orange)
+                    }
+
+                    if !failures.isEmpty {
+                        ScrollView {
+                            Text(failures.joined(separator: "\n"))
+                                .font(.system(size: 10))
+                                .foregroundColor(.red)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 80)
+                    }
+
+                    if isConverting {
+                        Button("Cancel") {
+                            conversionTask?.cancel()
+                        }
+                        .keyboardShortcut(.cancelAction)
+                    } else if !outputURLs.isEmpty {
+                        Button("Show in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting(outputURLs)
+                        }
                     }
 
                     Button {
@@ -183,36 +209,41 @@ public struct MediaConverterEditorView: View {
 
         guard savePanel.runModal() == .OK, let destFolder = savePanel.url else { return }
 
+        let inputs = fileURLs
+        let format = selectedFormat
+        let quality = compressionQuality
         isConverting = true
-        successCount = 0
+        failures = []
+        outputURLs = []
 
-        Task {
-            for (idx, url) in fileURLs.enumerated() {
-                await MainActor.run {
-                    progressText = "Converting (\(idx + 1)/\(fileURLs.count))..."
-                }
+        conversionTask = Task {
+            var outputs: [URL] = []
+            var failed: [String] = []
+            for (idx, url) in inputs.enumerated() {
+                if Task.isCancelled { break }
+                progressText = "Converting (\(idx + 1)/\(inputs.count))..."
 
-                let baseName = url.deletingPathExtension().lastPathComponent
-                let outURL = destFolder.appendingPathComponent("\(baseName).\(selectedFormat.fileExtension)")
-
+                let requested = destFolder.appendingPathComponent(url.deletingPathExtension().lastPathComponent).appendingPathExtension(format.fileExtension)
                 do {
-                    try ImageProcessor.convert(
-                        inputURL: url,
-                        targetFormat: selectedFormat,
-                        compressionQuality: compressionQuality,
-                        outputURL: outURL
-                    )
-                    await MainActor.run {
-                        successCount += 1
-                    }
+                    // Off the main actor so the window stays responsive; convert() picks a unique name itself.
+                    let written = try await Task.detached {
+                        try ImageProcessor.convert(inputURL: url, targetFormat: format, compressionQuality: quality, outputURL: requested)
+                    }.value
+                    outputs.append(written)
                 } catch {
-                    print("Conversion error for \(url): \(error)")
+                    failed.append("\(url.lastPathComponent): \(error.localizedDescription)")
                 }
             }
 
-            await MainActor.run {
-                isConverting = false
-                progressText = "Successfully converted \(successCount) file(s)!"
+            outputURLs = outputs
+            failures = failed
+            isConverting = false
+            conversionTask = nil
+            var summary = "Converted \(outputs.count) file(s)"
+            if !failed.isEmpty { summary += ", \(failed.count) failed" }
+            if outputs.count + failed.count < inputs.count { summary += " (cancelled)" }
+            progressText = summary + "."
+            if !outputs.isEmpty {
                 SoundManager.shared.playActionComplete()
             }
         }

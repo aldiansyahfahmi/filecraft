@@ -44,7 +44,7 @@ open build/FileCraft.app
 
 ### 2. Membangun ulang (Rebuild):
 ```bash
-./bundle.sh
+./bundle.sh   # build release, rakit .app, lalu ad-hoc codesign app + ffmpeg/cwebp
 ```
 
 ---
@@ -53,15 +53,18 @@ open build/FileCraft.app
 
 | Shortcut | Aksi |
 | :--- | :--- |
-| **⌥ ⌘ F** | Buka / Tutup Floating Drop Shelf |
-| **⌥ ⌘ W** | Buka Radial Petal Tool Wheel di posisi kursor |
-| **⌥ ⌘ I** | Buka Mockup Frame Studio |
-| **⌥ ⌘ M** | Buka Privacy & EXIF Metadata Cleaner |
-| **⌥ ⌘ P** | Buka PDF Organizer Studio |
-| **⌥ ⌘ Q** | Buka QR Code & OCR Studio |
-| **⌥ ⌘ C** | Buka Batch Media Converter |
+| **⌃ ⌥ ⌘ F** | Buka / Tutup Floating Drop Shelf |
+| **⌃ ⌥ ⌘ W** | Buka Radial Petal Tool Wheel di posisi kursor |
+| **⌃ ⌥ ⌘ I** | Buka Mockup Frame Studio |
+| **⌃ ⌥ ⌘ M** | Buka Privacy & EXIF Metadata Cleaner |
+| **⌃ ⌥ ⌘ P** | Buka PDF Organizer Studio |
+| **⌃ ⌥ ⌘ Q** | Buka QR Code & OCR Studio |
+| **⌃ ⌥ ⌘ C** | Buka Batch Media Converter |
 | **⌘ ,** | Buka Pengaturan (Settings) |
 | **⌘ Q** | Keluar dari FileCraft |
 | **Tahan ⇧ Shift saat Drag** | Otomatis memunculkan **Converter Wheel** (PNG, WEBP, HEIC, TIFF, AVIF, BMP, PDF) — drop langsung konversi in-place seketika! |
 | **Tahan ⌘ Command saat Drag** | Otomatis memunculkan **26 Tools Wheel** (Edit, Crop, Redact, Annotate, Compress, Video Tools, PDF Tools, dll.) |
 | **Tahan ⌃ Control saat Drag** | Otomatis memunculkan **6 File Actions Wheel** (AirDrop, Float Shelf, Copy, Move, Copy Path, Terminal) |
+
+> Pintasan ⌃ ⌥ ⌘ di atas berlaku global (Carbon hot key, tanpa izin Accessibility). Kombinasi ⌃ ⌥ ⌘ dipilih agar tidak bentrok dengan pintasan bawaan macOS atau aplikasi lain.
+> Wheel ditutup dengan **Esc**, klik di luar wheel, atau melepas drag di luar wheel.

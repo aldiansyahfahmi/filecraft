@@ -1,5 +1,33 @@
+import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
+
+// MARK: - Supported Input Types (lowercased extensions)
+enum FileKind {
+    static let image: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "tiff", "tif", "bmp", "avif"]
+    /// Containers AVFoundation can open (trim/crop/speed/split/join/snapshot need it).
+    static let avVideo: Set<String> = ["mp4", "mov", "m4v"]
+    static let video: Set<String> = avVideo.union(["mkv", "avi", "webm"])
+    static let audio: Set<String> = ["mp3", "m4a", "aac", "wav", "aiff", "aif", "flac", "ogg"]
+    static let document: Set<String> = ["txt", "md", "markdown", "rtf", "docx", "html", "htm"]
+    /// zip via ditto, plain gz/bz2 via gzip/bzip2, the rest via bsdtar (libarchive reads 7z and rar).
+    static let archive: Set<String> = ["zip", "tar", "gz", "tgz", "bz2", "tbz", "txz", "xz", "7z", "rar"]
+
+    static let canReadSVG = NSImage.imageTypes.contains(UTType.svg.identifier)
+    private static let imageIOEncoders = Set(CGImageDestinationCopyTypeIdentifiers() as? [String] ?? [])
+    private static let hasCWebP = ToolRunner.path(for: "cwebp") != nil
+
+    /// HEIC/AVIF encoding depends on the OS and hardware; WebP needs the bundled cwebp.
+    static func canEncode(_ action: RadialPetalAction) -> Bool {
+        switch action {
+        case .convertToHEIC: return imageIOEncoders.contains(UTType.heic.identifier)
+        case .convertToAVIF: return imageIOEncoders.contains("public.avif")
+        case .convertToWebP: return hasCWebP
+        default: return true
+        }
+    }
+}
 
 // MARK: - Supported Conversion Formats
 public enum ConversionFormat: String, CaseIterable, Identifiable, Sendable {
@@ -186,28 +214,34 @@ public enum RadialPetalAction: String, CaseIterable, Identifiable, Sendable {
         let ext = firstURL.pathExtension.lowercased()
         let isMultiple = urls.count > 1
 
-        if ["jpg", "jpeg", "png", "webp", "heic", "tiff", "bmp"].contains(ext) {
+        if FileKind.image.contains(ext) {
             return isMultiple
                 ? [.compress, .removeMetadata, .cropImage, .createPDF, .createCollage]
                 : [.compress, .removeMetadata, .editImage, .annotateImage, .frameImage, .cropImage, .redactImage]
         }
-        if ["mp4", "mov", "mkv", "avi", "webm"].contains(ext) {
+        if FileKind.avVideo.contains(ext) {
             return isMultiple
                 ? [.compress, .removeMetadata, .muteVideo, .trimVideo, .cropVideo, .changeVideoSpeed, .joinVideos]
                 : [.compress, .removeMetadata, .muteVideo, .trimVideo, .cropVideo, .changeVideoSpeed, .videoSnapshots, .splitVideo]
         }
-        if ["mp3", "m4a", "wav", "flac", "aiff"].contains(ext) {
-            return [.compress, .removeMetadata, .normalizeAudio, .audioToVideo, .trimAudio, .audioChannels, .redactAudio]
+        if FileKind.video.contains(ext) {
+            // ponytail: AVFoundation can't open mkv/avi/webm, so only the ffmpeg-backed tools; webm can't hold H.264.
+            return ext == "webm" ? [.removeMetadata] : [.compress, .removeMetadata]
+        }
+        if FileKind.audio.contains(ext) {
+            // redactAudio (bleep) has no implementation yet, so it's not offered. AVFoundation can't trim ogg.
+            let trim: [RadialPetalAction] = ext == "ogg" ? [] : [.trimAudio]
+            return [.compress, .removeMetadata, .normalizeAudio, .audioToVideo] + trim + [.audioChannels]
         }
         if ext == "pdf" {
             return isMultiple
                 ? [.compress, .removeMetadata, .splitPDF, .mergePDF]
                 : [.compress, .removeMetadata, .splitPDF, .organizePDF]
         }
-        if ["zip", "tar", "gz", "tgz", "rar"].contains(ext) {
+        if FileKind.archive.contains(ext) {
             return [.extractArchive]
         }
-        return [.compress, .removeMetadata, .floatShelf]
+        return [.floatShelf]
     }
 
     private static func conversions(for urls: [URL]) -> [RadialPetalAction] {
@@ -215,44 +249,52 @@ public enum RadialPetalAction: String, CaseIterable, Identifiable, Sendable {
             return [.convertToPNG, .convertToJPG, .convertToHEIC, .convertToTIFF, .convertToPDF]
         }
         let ext = firstURL.pathExtension.lowercased()
+        let own = ownConversion(ext)
+        var list: [RadialPetalAction]
 
-        if ["jpg", "jpeg", "png", "webp", "heic", "tiff", "bmp", "avif", "svg"].contains(ext) {
-            var list: [RadialPetalAction] = [
-                .convertToPNG, .convertToWebP, .convertToHEIC, .convertToTIFF, .convertToAVIF, .convertToBMP, .convertToPDF, .convertToJPG
-            ]
-            if ext == "jpg" || ext == "jpeg" {
-                list.removeAll { $0 == .convertToJPG }
-            } else if ext == "png" {
-                list.removeAll { $0 == .convertToPNG }
-            } else if ext == "webp" {
-                list.removeAll { $0 == .convertToWebP }
-            } else if ext == "heic" {
-                list.removeAll { $0 == .convertToHEIC }
-            } else if ext == "tiff" {
-                list.removeAll { $0 == .convertToTIFF }
-            } else if ext == "avif" {
-                list.removeAll { $0 == .convertToAVIF }
-            } else if ext == "bmp" {
-                list.removeAll { $0 == .convertToBMP }
-            }
-            return list
-        }
-        if ["mp4", "mov", "mkv", "avi", "webm"].contains(ext) {
-            return [.convertToMP4, .convertToMOV, .convertToGIF, .convertToMP3]
-        }
-        if ["mp3", "m4a", "wav", "flac", "aiff"].contains(ext) {
-            return [.convertToMP3, .convertToM4A, .convertToWAV, .convertToAIFF]
-        }
-        if ext == "pdf" {
-            return [.convertToJPG, .convertToPNG, .convertToTXT, .convertToDOCX]
-        }
-        if ["txt", "md", "rtf", "docx"].contains(ext) {
-            return [.convertToPDF, .convertToTXT, .convertToHTML, .convertToMD]
-        }
-        if ["zip", "tar", "gz", "rar"].contains(ext) {
+        if FileKind.image.contains(ext) || ext == "gif" || (ext == "svg" && FileKind.canReadSVG) {
+            list = [.convertToPNG, .convertToWebP, .convertToHEIC, .convertToTIFF, .convertToAVIF, .convertToBMP, .convertToPDF, .convertToJPG]
+            list.removeAll { !FileKind.canEncode($0) }
+        } else if FileKind.video.contains(ext) {
+            list = [.convertToMP4, .convertToMOV, .convertToGIF, .convertToMP3, .convertToM4A]
+        } else if FileKind.audio.contains(ext) {
+            list = [.convertToMP3, .convertToM4A, .convertToWAV, .convertToAIFF]
+        } else if ext == "pdf" {
+            list = [.convertToJPG, .convertToPNG, .convertToTXT, .convertToDOCX]
+        } else if FileKind.document.contains(ext) {
+            list = [.convertToPDF, .convertToTXT, .convertToHTML, .convertToMD, .convertToDOCX]
+        } else if ext == "zip" {
+            return [.extractArchive]
+        } else {
+            // Other archives are repacked as ZIP; any other file or folder is zipped.
             return [.convertToZIP]
         }
-        return [.convertToPNG, .convertToJPG, .convertToPDF]
+        list.removeAll { $0 == own }
+        return list
+    }
+
+    /// The conversion that would produce the input's own format (hidden from the wheel).
+    private static func ownConversion(_ ext: String) -> RadialPetalAction? {
+        switch ext {
+        case "jpg", "jpeg": return .convertToJPG
+        case "png": return .convertToPNG
+        case "webp": return .convertToWebP
+        case "heic", "heif": return .convertToHEIC
+        case "tif", "tiff": return .convertToTIFF
+        case "avif": return .convertToAVIF
+        case "bmp": return .convertToBMP
+        case "mp4": return .convertToMP4
+        case "mov": return .convertToMOV
+        case "mp3": return .convertToMP3
+        case "m4a": return .convertToM4A
+        case "wav": return .convertToWAV
+        case "aif", "aiff": return .convertToAIFF
+        case "docx": return .convertToDOCX
+        case "txt": return .convertToTXT
+        case "md", "markdown": return .convertToMD
+        case "htm", "html": return .convertToHTML
+        default: return nil
+        }
     }
 
     // MARK: - Presentation Metadata
